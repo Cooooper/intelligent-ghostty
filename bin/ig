@@ -1,0 +1,209 @@
+#!/usr/bin/env zsh
+# intelligent-ghostty — helper CLI（"大脑"）
+#
+# 职责（确定性代码部分）：采集终端上下文 → 组装 prompt → 路由到 agent 后端。
+# 判断类工作（诊断/回答）全部交给 agent，本脚本不内置任何规则推理。
+#
+# 子命令：
+#   ig ask <问题...>   带上下文向 agent 提问（`ai`/`?` 会走这里）
+#   ig fix             诊断上一条失败命令，给出修复（可 `cmd |& ig fix` 喂输出）
+#   ig panel           在当前 pane 启动交互式 agent 面板（配合 ghostty 分屏）
+#   ig backend [name]  查看 / 切换后端
+#   ig help
+#
+# 不调云、不持久化历史：上下文只在本次进程内组装后传给本地 agent CLI。
+
+emulate -L zsh
+set -o pipefail
+
+IG_HOME="${IG_HOME:-$HOME/.config/intelligent-ghostty}"
+IG_CONF="$IG_HOME/agents.conf"
+
+# --- 默认后端配置（agents.conf 不存在时的兜底） ------------------------------
+typeset -gA IG_ONESHOT IG_PANEL
+IG_BACKEND="claude"
+IG_ONESHOT[claude]='claude -p'
+IG_PANEL[claude]='claude'
+IG_ONESHOT[codex]='codex exec'
+IG_PANEL[codex]='codex'
+IG_ONESHOT[gemini]='gemini -p'
+IG_PANEL[gemini]='gemini'
+
+# 加载用户配置（覆盖默认）。这是用户自己 home 下的文件，source 可接受。
+[[ -r "$IG_CONF" ]] && source "$IG_CONF"
+
+# 环境变量 IG_BACKEND 优先级最高（方便临时切换：IG_BACKEND=codex ai ...）
+local backend="${IG_BACKEND}"
+
+_ig_die() { print -u2 -- "ig: $*"; exit 1; }
+
+_ig_oneshot_cmd() {
+  local b="$1"
+  [[ -n "${IG_ONESHOT[$b]-}" ]] || _ig_die "未知后端 '$b'（看 ig backend）"
+  print -r -- "${IG_ONESHOT[$b]}"
+}
+
+# --- 上下文采集 -------------------------------------------------------------
+# 目标命令优先级：IG_TARGET_*（调用方显式指定，如 Ctrl-G widget）
+#   > IG_PREV_*（typed ai/ig fix 之前那条，preexec 已快照）> IG_LAST_*。
+# 两条路径取的命令不同：typed 时该用 PREV，widget(未提交命令)时该用 LAST，
+# 所以让 widget 用 IG_TARGET_* 显式覆盖，避免拿成「上上条」。
+_ig_ctx_cmd()  { print -r -- "${IG_TARGET_CMD:-${IG_PREV_CMD:-${IG_LAST_CMD-}}}"; }
+_ig_ctx_exit() { print -r -- "${IG_TARGET_EXIT:-${IG_PREV_EXIT:-${IG_LAST_EXIT-}}}"; }
+_ig_ctx_cwd()  { print -r -- "${IG_TARGET_CWD:-${IG_PREV_CWD:-${IG_LAST_CWD:-$PWD}}}"; }
+
+# 若 stdin 是管道（非 tty），读进来当作命令输出上下文
+_ig_read_stdin() {
+  [[ -t 0 ]] && return 0
+  cat
+}
+
+_ig_build_context() {
+  local cmd exit cwd out
+  cmd="$(_ig_ctx_cmd)"
+  exit="$(_ig_ctx_exit)"
+  cwd="$(_ig_ctx_cwd)"
+  out="$(_ig_read_stdin)"
+
+  print -r -- "## 终端上下文"
+  print -r -- "OS: macOS   Shell: zsh"
+  print -r -- "cwd: ${cwd:-$PWD}"
+  [[ -n "$cmd" ]]  && print -r -- "上一条命令: $cmd"
+  [[ -n "$exit" ]] && print -r -- "退出码: $exit"
+  if [[ -n "$out" ]]; then
+    print -r -- ""
+    print -r -- "命令输出（截断到末尾 4000 字）:"
+    print -r -- '```'
+    print -r -- "${out: -4000}"
+    print -r -- '```'
+  fi
+}
+
+# 把组装好的 prompt 经 stdin 交给后端，回答打到 stdout
+_ig_call() {
+  local prompt="$1" cmd
+  cmd="$(_ig_oneshot_cmd "$backend")" || return 1
+  command -v "${cmd%% *}" >/dev/null 2>&1 \
+    || _ig_die "后端命令 '${cmd%% *}' 不在 PATH（装上它，或 ig backend 换一个）"
+  print -r -- "$prompt" | ${(z)cmd}
+}
+
+# --- 子命令 -----------------------------------------------------------------
+_ig_ask() {
+  local question="$*"
+  [[ -n "$question" ]] || _ig_die "用法: ai <问题>   或   ig ask <问题>"
+  local ctx prompt
+  ctx="$(_ig_build_context)"
+  prompt="你是嵌在终端里的助手。基于下面的终端上下文，用中文简洁回答用户问题；
+若需要执行命令，直接给出可复制的命令，不要长篇大论。
+
+$ctx
+
+## 用户问题
+$question"
+  _ig_call "$prompt"
+}
+
+_ig_fix() {
+  local ctx prompt
+  ctx="$(_ig_build_context)"
+  local cmd="$(_ig_ctx_cmd)"
+  [[ -n "$cmd" ]] || _ig_die "没有捕获到上一条命令（确认已 source integration.zsh）"
+  prompt="你是嵌在终端里的助手。下面命令执行失败了，请：
+1) 一句话说明失败原因；
+2) 给出可直接复制执行的修复命令（如有多个，按可能性排序）。
+用中文，简洁，别解释基础概念。
+
+$ctx"
+  _ig_call "$prompt"
+}
+
+# 只输出「一行可直接执行的修复命令」，供 igfix 函数 / Ctrl-G widget 消费。
+# 判断交给 agent；确定性清洗（去围栏、取首行非空）由这里做。
+_ig_fixcmd() {
+  local ctx prompt raw
+  ctx="$(_ig_build_context)"
+  local cmd="$(_ig_ctx_cmd)"
+  [[ -n "$cmd" ]] || _ig_die "没有捕获到上一条命令（确认已 source integration.zsh）"
+  prompt="上一条终端命令失败了。只输出一行可直接在 zsh 里执行的修复命令：
+不要任何解释、不要 markdown 代码块标记、不要前后缀。无法确定时输出空行。
+
+$ctx"
+  raw="$(_ig_call "$prompt")" || return 1
+  # 去掉 ``` 围栏行与空行，取第一行非空内容作为命令
+  print -r -- "$raw" \
+    | sed -e 's/^```[a-zA-Z]*$//' -e '/^```$/d' \
+    | awk 'NF{print; exit}'
+}
+
+_ig_panel() {
+  local pcmd="${IG_PANEL[$backend]-}"
+  [[ -n "$pcmd" ]] || _ig_die "后端 '$backend' 未配置 panel 命令"
+  command -v "${pcmd%% *}" >/dev/null 2>&1 \
+    || _ig_die "面板命令 '${pcmd%% *}' 不在 PATH"
+
+  print -P -- "%F{4}── intelligent-ghostty · agent 面板（后端: $backend）──%f"
+
+  # 纯交互（不喂上下文）：IG_PANEL_SEED=0
+  if [[ "${IG_PANEL_SEED:-1}" == "0" ]]; then
+    exec ${(z)pcmd}
+  fi
+
+  # 把进面板时捕获的终端上下文，作为交互式会话的「首条消息」真正喂给 agent，
+  # 这样一进面板就能直接追问刚才发生的事，不用再复制粘贴。
+  # 依赖：后端支持「位置参数 = 首条消息」（claude 支持 `claude "<msg>"`）。
+  # 不支持的后端设 IG_PANEL_SEED=0 退回纯交互。
+  local ctx seed
+  ctx="$(_ig_build_context </dev/null)"
+  seed="下面是我打开这个面板时的终端上下文，先记住、无需回复，等我接下来提问：
+
+$ctx"
+  exec ${(z)pcmd} "$seed"
+}
+
+_ig_backend() {
+  local target="$1"
+  if [[ -z "$target" ]]; then
+    print -- "当前后端: $backend"
+    print -- "可用后端: ${(k)IG_ONESHOT}"
+    return 0
+  fi
+  [[ -n "${IG_ONESHOT[$target]-}" ]] || _ig_die "未知后端 '$target'"
+  # 持久化到 agents.conf 的 IG_BACKEND 行
+  mkdir -p "$IG_HOME"
+  if [[ -r "$IG_CONF" ]] && grep -q '^IG_BACKEND=' "$IG_CONF"; then
+    local tmp="$IG_CONF.tmp.$$"
+    sed "s/^IG_BACKEND=.*/IG_BACKEND=$target/" "$IG_CONF" > "$tmp" && mv "$tmp" "$IG_CONF"
+  else
+    print -- "IG_BACKEND=$target" >> "$IG_CONF"
+  fi
+  print -- "已切换后端 → $target"
+}
+
+_ig_help() {
+  print -r -- "intelligent-ghostty — 给 ghostty 加 agent 能力（sidecar）
+
+用法:
+  ai <问题>          带终端上下文向 agent 提问（= ig ask）
+  ig ask <问题>
+  ig fix             诊断上一条失败的命令；可 \`cmd |& ig fix\` 把输出一起喂入
+  ig panel           启动交互式 agent 面板（先用 ghostty 分屏，再在新 pane 跑它）
+  ig backend [name]  查看/切换后端（claude / codex / gemini / ...）
+  ig help
+
+后端配置: $IG_CONF
+临时换后端: IG_BACKEND=codex ai \"...\"
+关闭行内提示: export IG_HINTS=0"
+}
+
+# --- 入口 -------------------------------------------------------------------
+local sub="${1-}"; shift 2>/dev/null
+case "$sub" in
+  ask)     _ig_ask "$@" ;;
+  fix)     _ig_fix "$@" ;;
+  fixcmd)  _ig_fixcmd "$@" ;;
+  panel)   _ig_panel "$@" ;;
+  backend) _ig_backend "$@" ;;
+  ""|help|-h|--help) _ig_help ;;
+  *)       _ig_die "未知子命令 '$sub'（看 ig help）" ;;
+esac
